@@ -26,6 +26,7 @@ fn run_redacted(dir: &Path, args: &[&str], stdin: &str) -> Output {
         .args(args)
         .current_dir(dir.join("proj"))
         .env("HOME", dir.join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("REDACTED_STATS_FILE", dir.join("stats.jsonl"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1009,4 +1010,27 @@ fn a_monitor_command_that_closes_the_wrapper_early_still_cannot_print_a_secret_u
     let seen = String::from_utf8_lossy(&monitored.stdout).into_owned()
         + &String::from_utf8_lossy(&monitored.stderr);
     assert!(!seen.contains(&fake_aws_access_key()), "{seen}");
+}
+
+#[test]
+fn audit_reports_a_saved_secret_without_its_value_and_changes_nothing() {
+    let dir = sandbox("audit");
+    let project = dir.join("home/.claude/projects/-proj");
+    fs::create_dir_all(&project).unwrap();
+    let transcript = format!(
+        r#"{{"type":"user","timestamp":"2026-12-12T08:00:00Z","message":{{"content":"key {}"}}}}"#,
+        fake_aws_access_key()
+    );
+    fs::write(project.join("s.jsonl"), &transcript).unwrap();
+
+    let output = run_redacted(&dir, &["audit"], "");
+    assert!(output.status.success());
+    let report = stdout(&output);
+    assert!(report.contains("aws_access_key  ...Q7Q7"), "{report}");
+    assert!(!report.contains(&fake_aws_access_key()), "{report}");
+    assert_eq!(
+        fs::read_to_string(project.join("s.jsonl")).unwrap(),
+        transcript
+    );
+    assert!(!dir.join("stats.jsonl").exists());
 }

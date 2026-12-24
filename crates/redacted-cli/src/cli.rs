@@ -13,7 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 use crate::config::{self, Config, ConfigError, EngineConfig};
-use crate::{hook, init, opencode, pre_hook, stats, stream, verify};
+use crate::{audit, hook, init, opencode, pre_hook, stats, stream, verify};
 use redacted_core::scrub::Scrubber;
 
 #[derive(Parser)]
@@ -52,6 +52,8 @@ enum CliCommand {
     },
     /// Show how often each pattern has redacted secrets
     Stats,
+    /// Find secrets already saved in Claude Code transcripts (reads only)
+    Audit,
     /// Learn secrets from a .env file and install the hook
     Init {
         /// Env file to learn from (skips the .env* search in this directory)
@@ -98,7 +100,17 @@ pub fn run() -> ExitCode {
         println!("redacted version {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    let result = match cli.command {
+    match run_command(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_command(command: Option<CliCommand>) -> Result<(), String> {
+    match command {
         Some(CliCommand::Scrub {
             stream: true, cwd, ..
         }) => stream::run(cwd.as_deref()),
@@ -114,6 +126,7 @@ pub fn run() -> ExitCode {
         Some(CliCommand::Scrub { .. }) => run_scrub(),
         Some(CliCommand::Verify { format }) => verify::run(format),
         Some(CliCommand::Stats) => show_stats(),
+        Some(CliCommand::Audit) => audit::run(),
         Some(CliCommand::Init {
             env_file,
             local,
@@ -125,13 +138,6 @@ pub fn run() -> ExitCode {
         None => {
             let _ = Cli::command().print_help();
             Ok(())
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
         }
     }
 }
