@@ -8,6 +8,7 @@ Everything about installing, configuring and running `redacted`. The [README](..
 - [Configuration](#configuration)
 - [Verify](#verify)
 - [Stats](#stats)
+- [Audit](#audit)
 - [Uninstall](#uninstall)
 - [Upgrading from 0.7](#upgrading-from-07)
 - [Other tools](#other-tools)
@@ -331,6 +332,35 @@ By pattern:
 - Pattern names and counts only, never values. The file is created with mode 0600.
 - `REDACTED_STATS_FILE` overrides the path.
 - Raw-text mode records nothing.
+
+## Audit
+
+```bash
+redacted audit
+```
+
+```
+Scanned 42 files in ~/.claude/projects
+
+1 secret found:
+
+aws_access_key  ...0001
+  seen     2026-12-12 to 2026-12-14, 2 sessions
+  in       ! command, Bash output
+  project  ~/code/myapp
+  latest   ~/.claude/projects/-Users-me-code-myapp/<session>.jsonl:128
+```
+
+Finds secrets that are already saved in Claude Code transcripts, so you know which to rotate. It covers what the hooks missed: sessions from before the install and commands typed with `!`.
+
+- Reads every session and subagent `.jsonl` and the `.txt` files in `tool-results` under `~/.claude/projects`, or `$CLAUDE_CONFIG_DIR/projects`. Other assistants are not covered.
+- Read-only. It changes no transcript, sends nothing and records no stats.
+- The same value counts as one secret however often it appears. The value is never printed, only the hint its redaction marker would show.
+- Uses the global config and `engine.yml`. Project files are not read.
+- Being in a transcript does not prove the model read it. Treat it as exposed anyway.
+- Images and other base64 attachments are skipped, so a secret visible in a screenshot is not found.
+- Example keys and test fixtures are reported too when they have the shape of a real key.
+- Exits 0 whether or not it finds secrets, and 1 when a file could not be read.
 
 ## Uninstall
 
