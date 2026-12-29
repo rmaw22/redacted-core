@@ -433,10 +433,10 @@ dependencies = [
 name = "redacted-core"
 version = "1.1.0"
 dependencies = [
+ "aho-corasick",
  "regex",
  "serde",
  "serde_json",
- "serde_yaml",
  "sha2",
 ]
 

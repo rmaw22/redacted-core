@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod scrub;
+pub mod tokenize;
 
 // Decoy-secret generators used only by tests. Core's own tests see it under
 // `cfg(test)`; downstream crates enable the `test-support` feature to reuse it.

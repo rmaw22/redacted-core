@@ -275,13 +275,8 @@ fn builtin_patterns_redact_with_label_and_hint() {
 
 #[test]
 fn every_builtin_pattern_has_a_test_case() {
-    let engine: serde_yaml::Value = serde_yaml::from_str(BUILTIN_ENGINE_YML).unwrap();
-    let mut in_yml: Vec<String> = engine["patterns"]
-        .as_sequence()
-        .unwrap()
-        .iter()
-        .map(|p| p["name"].as_str().unwrap().to_string())
-        .collect();
+    let engine = super::engine_yml::parse(BUILTIN_ENGINE_YML).unwrap();
+    let mut in_yml: Vec<String> = engine.patterns.into_iter().map(|p| p.name).collect();
     let mut in_cases: Vec<String> = builtin_pattern_cases()
         .iter()
         .map(|case| case.name.to_string())
@@ -643,12 +638,12 @@ fn heuristic_thresholds_come_from_config() {
     assert!(scrubber_with_heuristic(loose).scrub(short).has_redactions());
     // Only an absent threshold takes its default; an explicit 0 is honored.
     let zero: crate::config::HeuristicConfig =
-        serde_yaml::from_str("{enabled: true, min_length: 0}").unwrap();
+        serde_json::from_str(r#"{"enabled": true, "min_length": 0}"#).unwrap();
     assert!(scrubber_with_heuristic(zero).scrub(short).has_redactions());
     // A lowercase-only value has one character class, so it passes only at 0.
     let one_class = "FOO_CONF=qwertyuiopasdfghjk";
     let zero: crate::config::HeuristicConfig =
-        serde_yaml::from_str("{enabled: true, min_char_classes: 0}").unwrap();
+        serde_json::from_str(r#"{"enabled": true, "min_char_classes": 0}"#).unwrap();
     assert!(
         scrubber_with_heuristic(zero)
             .scrub(one_class)
@@ -777,4 +772,63 @@ pub(super) fn clean_corpus() -> Vec<(String, String)> {
     files.sort();
     assert!(!files.is_empty(), "corpus not found");
     files
+}
+
+#[test]
+fn scrubber_and_tokenize_types_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Scrubber>();
+    assert_send_sync::<crate::tokenize::TokenVault>();
+    assert_send_sync::<crate::tokenize::StreamRehydrator>();
+}
+
+#[test]
+fn find_matches_scrub_findings_across_tiers_and_overlapping_prefixes() {
+    assert!(default_scrubber().find("just plain text").is_empty());
+
+    let aws = fake_secrets::aws_access_key();
+    let anthropic = format!("sk-ant-{}", fake_secrets::alnum(24));
+    let openrouter = format!("sk-or-v1-{}", fake_secrets::hex(48));
+    let openai = format!("sk-{}", fake_secrets::alnum(48));
+    let learned_val = format!("tok_{}", fake_secrets::alnum(16));
+    let mail = fake_secrets::email();
+    let cfg = Config {
+        learned: vec![learn("CUSTOM", &learned_val).unwrap()],
+        pii: crate::config::PiiConfig {
+            email: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let scrubber = Scrubber::new(&cfg, &EngineConfig::default()).unwrap();
+    let text = format!(
+        "{aws} {anthropic} {openrouter} {openai} DB_PASSWORD=Tr0ub4dor-99 {learned_val} {mail}"
+    );
+    let scrubbed = scrubber.scrub(&text);
+    assert_eq!(scrubber.find(&text), scrubbed.findings);
+    assert_eq!(scrubbed.findings.len(), 7);
+}
+
+#[test]
+fn scrub_with_rewrites_findings_and_skips_none() {
+    let scrubber = default_scrubber();
+    let clean = scrubber.scrub_with("no secrets here", |_, _| Some("X".into()));
+    assert_eq!(clean.text, "no secrets here");
+    assert_eq!(clean.count, 0);
+    assert!(clean.findings.is_empty());
+
+    let aws = fake_secrets::aws_access_key();
+    let input = format!("a={aws} DB_PASSWORD=Tr0ub4dor-99");
+    let result = scrubber.scrub_with(&input, |finding, _| {
+        if finding.name == "aws_access_key" {
+            Some("<AWS>".to_string())
+        } else {
+            None
+        }
+    });
+    assert_eq!(result.text, "a=<AWS> DB_PASSWORD=Tr0ub4dor-99");
+    assert_eq!(result.count, 1);
+    assert_eq!(result.findings.len(), 1);
+    assert_eq!(result.counts_by_pattern.get("aws_access_key"), Some(&1));
+    assert!(!result.counts_by_pattern.contains_key("password_assignment"));
 }
