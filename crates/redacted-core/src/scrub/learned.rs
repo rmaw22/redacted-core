@@ -1,72 +1,167 @@
 //! Learned tier: secrets `init` stored as a sha256 and length, matched exactly
 //! or by their derived shape, and the markers that replace them.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use sha2::{Digest, Sha256};
 
-use super::{Replacement, ScrubResult, Scrubber, last_chars};
+use super::{Replacement, ScanState, Scrubber, last_chars};
 use crate::config::LearnedSecret;
+
+/// Compact set of learned byte lengths: O(1) bitmask for `< 128` bytes, set above.
+#[derive(Default)]
+pub(super) struct LengthSet {
+    low_mask: u128,
+    high: HashSet<usize>,
+    min_len: usize,
+    initialized: bool,
+}
+
+impl LengthSet {
+    pub(super) fn insert(&mut self, len: usize) {
+        if !self.initialized || len < self.min_len {
+            self.min_len = len;
+            self.initialized = true;
+        }
+        if len < 128 {
+            self.low_mask |= 1u128 << len;
+        } else {
+            self.high.insert(len);
+        }
+    }
+
+    pub(super) fn contains(&self, len: usize) -> bool {
+        if len < 128 {
+            (self.low_mask & (1u128 << len)) != 0
+        } else {
+            self.high.contains(&len)
+        }
+    }
+
+    pub(super) fn min_len(&self) -> usize {
+        self.min_len
+    }
+}
+
+/// Decodes a strict 64-character lowercase hex SHA-256 string into raw bytes.
+pub(super) fn decode_sha256_hex(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    for (i, slot) in digest.iter_mut().enumerate() {
+        let high = hex_nibble(bytes[i * 2])?;
+        let low = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(digest)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
 
 impl Scrubber {
     /// Shapes first, then exact hashes on the rewritten text, so a span a shape
     /// already redacted is a marker and cannot match again.
-    pub(super) fn scrub_learned(&self, result: &mut ScrubResult) {
+    pub(super) fn scrub_learned(&self, state: &mut ScanState<'_>) {
         for (name, shape) in &self.learned_shapes {
             let spans = shape
-                .find_iter(&result.text)
+                .find_iter(&state.text)
                 .map(|found| (found.start(), found.end(), name.as_str()))
                 .collect();
-            redact_spans(result, spans);
+            redact_spans(state, spans);
         }
-        if self.learned_name_by_hash.is_empty() {
+        if self.learned_name_by_digest.is_empty() {
             return;
         }
         // A value holding `@`, `(` or quotes spans several value-char runs, so
         // non-whitespace runs go second, on the rewritten text so a marker is never matched again.
         for run_regex in [&self.value_char_run, &self.non_whitespace_run] {
-            let runs = run_regex
-                .find_iter(&result.text)
-                .map(|found| (found.start(), found.end()))
-                .collect();
-            let spans = self.spans_matching_learned_hashes(&result.text, runs);
-            redact_spans(result, spans);
+            let spans = self.spans_matching_learned_hashes(&state.text, run_regex);
+            redact_spans(state, spans);
         }
     }
 
     fn spans_matching_learned_hashes(
         &self,
         text: &str,
-        runs: Vec<(usize, usize)>,
+        run_regex: &regex::Regex,
     ) -> Vec<(usize, usize, &str)> {
         let mut spans = Vec::new();
-        // The `'runs` label names this outer loop so an inner loop can continue it.
-        'runs: for (run_start, run_end) in runs {
-            // `KEY=value` is one run, so also try each suffix after `=` or `:`.
-            let mut starts = vec![run_start];
-            let run = &text[run_start..run_end];
-            starts.extend(
-                run.match_indices(['=', ':'])
-                    .map(|(i, _)| run_start + i + 1),
-            );
-            for start in starts {
-                for (candidate_start, candidate_end) in peeled_candidate_spans(text, start, run_end)
-                {
-                    if candidate_start >= candidate_end
-                        || !self
-                            .learned_byte_lengths
-                            .contains(&(candidate_end - candidate_start))
-                    {
-                        continue;
-                    }
-                    let hash = sha256_hex(&text[candidate_start..candidate_end]);
-                    if let Some(name) = self.learned_name_by_hash.get(&hash) {
-                        spans.push((candidate_start, candidate_end, name.as_str()));
-                        // One learned match per run, then on to the next run.
-                        continue 'runs;
-                    }
-                }
+        let min_len = self.learned_lengths.min_len();
+        'runs: for found in run_regex.find_iter(text) {
+            let (run_start, run_end) = (found.start(), found.end());
+            if run_end - run_start < min_len {
+                continue;
+            }
+            if let Some(hit) = self.first_hash_match(text, run_start, run_end, min_len) {
+                spans.push(hit);
+                continue 'runs;
             }
         }
         spans
+    }
+
+    fn first_hash_match(
+        &self,
+        text: &str,
+        run_start: usize,
+        run_end: usize,
+        min_len: usize,
+    ) -> Option<(usize, usize, &str)> {
+        let run = &text[run_start..run_end];
+        // `KEY=value` is one run, so also try each suffix after `=` or `:`.
+        let starts = std::iter::once(run_start).chain(
+            run.match_indices(['=', ':'])
+                .map(|(i, _)| run_start + i + 1),
+        );
+        for start in starts {
+            if run_end - start < min_len {
+                break;
+            }
+            if let Some(hit) = self.match_peeled_candidates(text, start, run_end) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn match_peeled_candidates(
+        &self,
+        text: &str,
+        start: usize,
+        run_end: usize,
+    ) -> Option<(usize, usize, &str)> {
+        let mut seen = [(0usize, 0usize); 4];
+        let mut seen_len = 0;
+        for span @ (candidate_start, candidate_end) in peeled_candidate_spans(text, start, run_end)
+        {
+            if seen[..seen_len].contains(&span) {
+                continue;
+            }
+            seen[seen_len] = span;
+            seen_len += 1;
+            if candidate_start >= candidate_end
+                || !self
+                    .learned_lengths
+                    .contains(candidate_end - candidate_start)
+            {
+                continue;
+            }
+            let digest: [u8; 32] =
+                Sha256::digest(&text.as_bytes()[candidate_start..candidate_end]).into();
+            if let Some(name) = self.learned_name_by_digest.get(&digest) {
+                return Some((candidate_start, candidate_end, name.as_str()));
+            }
+        }
+        None
     }
 }
 
@@ -97,10 +192,14 @@ fn peeled_candidate_spans(text: &str, start: usize, end: usize) -> [(usize, usiz
 }
 
 pub fn sha256_hex(text: &str) -> String {
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// The 4-char hint, or None when it would be a third or more of the value.
@@ -180,11 +279,11 @@ pub fn shape_prefix(sample: &str) -> Option<&str> {
 }
 
 /// Rewrites sorted, non-overlapping spans as learned markers.
-fn redact_spans(result: &mut ScrubResult, spans: Vec<(usize, usize, &str)>) {
+fn redact_spans(state: &mut ScanState<'_>, spans: Vec<(usize, usize, &str)>) {
     if spans.is_empty() {
         return;
     }
-    let text = &result.text;
+    let text = state.text.as_ref();
     let mut out = String::with_capacity(text.len());
     let mut copied_until = 0;
     let mut replacements = Vec::with_capacity(spans.len());
@@ -205,10 +304,10 @@ fn redact_spans(result: &mut ScrubResult, spans: Vec<(usize, usize, &str)>) {
         });
     }
     out.push_str(&text[copied_until..]);
-    result.text = out;
-    result.markers.record(&replacements);
+    state.text = Cow::Owned(out);
+    state.markers.record(&replacements);
     for (_, _, name) in spans {
-        result.add_redactions(name, 1);
+        state.add_redactions(name, 1);
     }
 }
 

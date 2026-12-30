@@ -5,6 +5,7 @@
 // file calls from them (and the shared test helpers) is marked `pub(super)`.
 #[cfg(test)]
 mod benchmark;
+mod engine_yml;
 mod findings;
 mod go_regex;
 mod guards;
@@ -12,70 +13,42 @@ mod learned;
 #[cfg(test)]
 mod learned_benchmark;
 mod pii;
+mod prefilter;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use regex::Regex;
-use serde::Deserialize;
 
 use crate::config::{Config, CustomPattern, EngineConfig, HeuristicConfig, PiiConfig};
+use engine_yml::BuiltinPattern;
 pub use findings::Finding;
 use findings::{MarkerLog, Replacement};
 use go_regex::go_to_rust_regex;
 // Re-exported so callers write `scrub::sha256_hex`, not `scrub::learned::sha256_hex`.
 pub use guards::percent_decode;
+use learned::{LengthSet, decode_sha256_hex};
 pub use learned::{derive_shape, learn, learned_value_hint, sha256_hex, shape_prefix};
+use prefilter::{PatternPrefilter, PrefilterSpec};
 
-const BUILTIN_ENGINE_YML: &str = include_str!("engine.yml");
-
-#[derive(Deserialize)]
-struct BuiltinPatternYaml {
-    name: String,
-    regex: String,
-    #[serde(default)]
-    includes_key: bool,
-    #[serde(default)]
-    prefilters: Vec<String>,
-    #[serde(default)]
-    prefilters_ignore_case: Vec<String>,
-    #[serde(default)]
-    opt_in: bool,
-    /// `hint: false` keeps the last four characters out of the marker.
-    #[serde(default = "default_hint")]
-    hint: bool,
-}
-
-fn default_hint() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct BuiltinEngine {
-    value_safe_char: String,
-    allow_values: Vec<String>,
-    patterns: Vec<BuiltinPatternYaml>,
-}
+pub(super) const BUILTIN_ENGINE_YML: &str = include_str!("engine.yml");
 
 struct Pattern {
     name: String,
     regex: Regex,
     includes_key: bool,
-    prefilters: Vec<String>,
-    prefilters_ignore_case: Vec<String>,
     is_heuristic: bool,
     /// Whether the marker ends with the last four characters of the match.
     shows_hint: bool,
 }
 
 impl Pattern {
-    /// No key handling and no prefilters, as user patterns from engine.yml run.
+    /// No key handling, as user patterns from engine.yml run.
     fn unkeyed(name: String, regex: Regex) -> Self {
         Pattern {
             name,
             regex,
             includes_key: false,
-            prefilters: Vec::new(),
-            prefilters_ignore_case: Vec::new(),
             is_heuristic: false,
             shows_hint: true,
         }
@@ -85,22 +58,49 @@ impl Pattern {
 /// Every tier compiled once from the config, then reused for each scrub.
 pub struct Scrubber {
     patterns: Vec<Pattern>,
-    disabled_patterns: HashSet<String>,
+    prefilter: PatternPrefilter,
     /// A match containing one of these key names is left alone.
     allowed_keys_upper: Vec<String>,
     /// A match whose value fits one of these is left alone.
     allow_values: Vec<Regex>,
     /// Learned name and the regex derived from its sample.
     learned_shapes: Vec<(String, Regex)>,
-    learned_name_by_hash: HashMap<String, String>,
-    /// Only candidates of these byte lengths are hashed.
-    learned_byte_lengths: HashSet<usize>,
+    learned_name_by_digest: HashMap<[u8; 32], String>,
+    /// Only candidates whose byte length sits here are hashed.
+    learned_lengths: LengthSet,
     /// Runs of the characters a value can hold (engine.yml `value_safe_char`).
     value_char_run: Regex,
     /// For values holding `@`, `(` or quotes, which split a `value_char_run`.
     non_whitespace_run: Regex,
     heuristic_pattern: Option<Pattern>,
     heuristic_thresholds: HeuristicConfig,
+}
+
+/// Borrow-friendly scan accumulator: clean inputs never allocate a copy.
+struct ScanState<'a> {
+    text: Cow<'a, str>,
+    count: usize,
+    counts_by_pattern: BTreeMap<String, usize>,
+    markers: MarkerLog,
+}
+
+impl<'a> ScanState<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text: Cow::Borrowed(text),
+            count: 0,
+            counts_by_pattern: BTreeMap::new(),
+            markers: MarkerLog::default(),
+        }
+    }
+
+    fn add_redactions(&mut self, name: &str, redactions: usize) {
+        if redactions == 0 {
+            return;
+        }
+        *self.counts_by_pattern.entry(name.to_string()).or_default() += redactions;
+        self.count += redactions;
+    }
 }
 
 /// The rewritten text, how many redactions each pattern made, and where each
@@ -112,24 +112,11 @@ pub struct ScrubResult {
     pub counts_by_pattern: BTreeMap<String, usize>,
     /// In text order, never overlapping. Offsets are bytes into the original.
     pub findings: Vec<Finding>,
-    /// Filled while the tiers run, then turned into `findings`.
-    markers: MarkerLog,
 }
 
 impl ScrubResult {
     pub fn has_redactions(&self) -> bool {
         self.count > 0
-    }
-
-    /// Zero adds nothing, so a pattern that never matched stays out of
-    /// `counts_by_pattern`.
-    fn add_redactions(&mut self, name: &str, redactions: usize) {
-        if redactions == 0 {
-            return;
-        }
-        // entry() finds or inserts the key; or_default() starts a new count at 0.
-        *self.counts_by_pattern.entry(name.to_string()).or_default() += redactions;
-        self.count += redactions;
     }
 }
 
@@ -137,43 +124,77 @@ fn compile_go_regex(expr: &str) -> Result<Regex, String> {
     Regex::new(&go_to_rust_regex(expr)).map_err(|e| format!("invalid regex {expr:?}: {e}"))
 }
 
-/// The engine.yml patterns followed by the user's, each compiled from Go syntax.
+/// Enabled engine.yml patterns followed by user patterns, with their combined prefilter.
 fn compile_vendor_patterns(
-    builtin: Vec<BuiltinPatternYaml>,
+    builtin: Vec<BuiltinPattern>,
     user: &[CustomPattern],
     pii: &PiiConfig,
-) -> Result<Vec<Pattern>, String> {
+    disabled: &HashSet<&str>,
+) -> Result<(Vec<Pattern>, PatternPrefilter), String> {
     let mut patterns = Vec::new();
+    let mut filter_storage: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for pattern in builtin {
-        // An opt_in row is PII: it runs only when its toggle in `pii` is on.
-        if pattern.opt_in && !pii.is_on(&pattern.name) {
+        if (pattern.opt_in && !pii.is_on(&pattern.name)) || disabled.contains(pattern.name.as_str())
+        {
             continue;
         }
         patterns.push(Pattern {
             regex: compile_go_regex(&pattern.regex)?,
             name: pattern.name,
             includes_key: pattern.includes_key,
-            prefilters: pattern.prefilters,
-            prefilters_ignore_case: pattern.prefilters_ignore_case,
             is_heuristic: false,
             shows_hint: pattern.hint,
         });
+        filter_storage.push((pattern.prefilters, pattern.prefilters_ignore_case));
     }
     for pattern in user {
+        if disabled.contains(pattern.name.as_str()) {
+            continue;
+        }
         patterns.push(Pattern::unkeyed(
             pattern.name.clone(),
             compile_go_regex(&pattern.regex)?,
         ));
+        filter_storage.push((Vec::new(), Vec::new()));
     }
-    Ok(patterns)
+    let prefilter = build_prefilter(&filter_storage);
+    Ok((patterns, prefilter))
+}
+
+fn build_prefilter(storage: &[(Vec<String>, Vec<String>)]) -> PatternPrefilter {
+    let exact_refs: Vec<Vec<&str>> = storage
+        .iter()
+        .map(|(exact, _)| exact.iter().map(String::as_str).collect())
+        .collect();
+    let icase_refs: Vec<Vec<&str>> = storage
+        .iter()
+        .map(|(_, icase)| icase.iter().map(String::as_str).collect())
+        .collect();
+    let specs: Vec<PrefilterSpec<'_>> = exact_refs
+        .iter()
+        .zip(&icase_refs)
+        .map(|(prefilters, prefilters_ignore_case)| PrefilterSpec {
+            prefilters,
+            prefilters_ignore_case,
+        })
+        .collect();
+    PatternPrefilter::build(&specs)
 }
 
 impl Scrubber {
     pub fn new(config: &Config, user_engine: &EngineConfig) -> Result<Self, String> {
-        let builtin: BuiltinEngine =
-            serde_yaml::from_str(BUILTIN_ENGINE_YML).map_err(|e| format!("engine.yml: {e}"))?;
-        let patterns =
-            compile_vendor_patterns(builtin.patterns, &user_engine.patterns, &config.pii)?;
+        let builtin = engine_yml::parse(BUILTIN_ENGINE_YML)?;
+        let disabled: HashSet<&str> = config
+            .disabled_patterns
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (patterns, prefilter) = compile_vendor_patterns(
+            builtin.patterns,
+            &user_engine.patterns,
+            &config.pii,
+            &disabled,
+        )?;
         let allow_values = builtin
             .allow_values
             .iter()
@@ -181,28 +202,19 @@ impl Scrubber {
             .map(|expr| compile_go_regex(expr))
             .collect::<Result<_, _>>()?;
         let heuristic_pattern = compile_heuristic(&config.heuristic, &builtin.value_safe_char)?;
-        let mut learned_shapes = Vec::new();
-        let mut learned_name_by_hash = HashMap::new();
-        let mut learned_byte_lengths = HashSet::new();
-        for learned in &config.learned {
-            learned_name_by_hash.insert(learned.sha256.clone(), learned.name.clone());
-            learned_byte_lengths.insert(learned.byte_len);
-            if let Some(shape) = &learned.shape {
-                learned_shapes.push((learned.name.clone(), compile_go_regex(shape)?));
-            }
-        }
+        let learned = compile_learned(&config.learned)?;
         Ok(Scrubber {
             patterns,
-            disabled_patterns: config.disabled_patterns.iter().cloned().collect(),
+            prefilter,
             allowed_keys_upper: config
                 .allowed_keys
                 .iter()
                 .map(|a| a.to_uppercase())
                 .collect(),
             allow_values,
-            learned_shapes,
-            learned_name_by_hash,
-            learned_byte_lengths,
+            learned_shapes: learned.shapes,
+            learned_name_by_digest: learned.name_by_digest,
+            learned_lengths: learned.lengths,
             value_char_run: compile_go_regex(&format!("{}+", builtin.value_safe_char))?,
             non_whitespace_run: compile_go_regex(r"[^ \t\n\x0C\r]+")?,
             heuristic_pattern,
@@ -210,50 +222,82 @@ impl Scrubber {
         })
     }
 
+    /// Scrubs `text`, replacing matches with `[REDACTED:...]` markers.
     pub fn scrub(&self, text: &str) -> ScrubResult {
-        let mut result = ScrubResult {
-            text: text.to_string(),
-            ..Default::default()
-        };
-        // Lowered once, like Go 0.7: redaction markers never add a prefilter literal.
-        let mut lowercase_text: Option<String> = None;
-        for pattern in &self.patterns {
-            if self.disabled_patterns.contains(&pattern.name) {
-                continue;
-            }
-            if !pattern.prefilters.is_empty()
-                && !pattern
-                    .prefilters
-                    .iter()
-                    .any(|literal| result.text.contains(literal.as_str()))
-            {
-                continue;
-            }
-            if !pattern.prefilters_ignore_case.is_empty() {
-                // Computes the lowercase copy on first use only, then reuses it.
-                let lowercase = lowercase_text.get_or_insert_with(|| result.text.to_lowercase());
-                if !pattern
-                    .prefilters_ignore_case
-                    .iter()
-                    .any(|literal| lowercase.contains(literal.as_str()))
-                {
-                    continue;
-                }
-            }
-            self.redact_matches(pattern, &mut result);
+        let state = self.scan(text);
+        ScrubResult {
+            text: state.text.into_owned(),
+            count: state.count,
+            counts_by_pattern: state.counts_by_pattern,
+            findings: state.markers.into_findings(),
         }
-        self.scrub_learned(&mut result);
-        if let Some(pattern) = &self.heuristic_pattern {
-            self.redact_matches(pattern, &mut result);
-        }
-        result.findings = std::mem::take(&mut result.markers).into_findings();
-        result
     }
 
-    /// Rewrites every match the guards let through; the text is left as it is when there is none.
-    fn redact_matches(&self, pattern: &Pattern, result: &mut ScrubResult) {
-        let text = &result.text;
+    /// Returns all non-overlapping findings in text order without allocating a
+    /// copy of `text` when nothing matches.
+    pub fn find(&self, text: &str) -> Vec<Finding> {
+        self.scan(text).markers.into_findings()
+    }
+
+    /// Scans `text` and lets `replace` choose the replacement for each finding.
+    /// Returning `None` keeps the original slice and excludes it from counts.
+    pub fn scrub_with<F>(&self, text: &str, mut replace: F) -> ScrubResult
+    where
+        F: FnMut(&Finding, &str) -> Option<String>,
+    {
+        let findings = self.find(text);
+        if findings.is_empty() {
+            return ScrubResult {
+                text: text.to_string(),
+                ..Default::default()
+            };
+        }
         let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        let mut kept = Vec::with_capacity(findings.len());
+        let mut counts = BTreeMap::new();
+        for finding in findings {
+            let (start, end) = (finding.start, finding.end);
+            out.push_str(&text[cursor..start]);
+            let raw = &text[start..end];
+            if let Some(replacement) = replace(&finding, raw) {
+                out.push_str(&replacement);
+                *counts.entry(finding.name.clone()).or_insert(0) += 1;
+                kept.push(finding);
+            } else {
+                out.push_str(raw);
+            }
+            cursor = end;
+        }
+        out.push_str(&text[cursor..]);
+        let count = kept.len();
+        ScrubResult {
+            text: out,
+            count,
+            counts_by_pattern: counts,
+            findings: kept,
+        }
+    }
+
+    fn scan<'a>(&self, text: &'a str) -> ScanState<'a> {
+        let mut state = ScanState::new(text);
+        let active = self.prefilter.active_patterns(text);
+        for (index, pattern) in self.patterns.iter().enumerate() {
+            if active.get(index) {
+                self.redact_matches(pattern, &mut state);
+            }
+        }
+        self.scrub_learned(&mut state);
+        if let Some(pattern) = &self.heuristic_pattern {
+            self.redact_matches(pattern, &mut state);
+        }
+        state
+    }
+
+    /// Rewrites every match the guards let through; `state.text` stays borrowed when none match.
+    fn redact_matches(&self, pattern: &Pattern, state: &mut ScanState<'_>) {
+        let text = state.text.as_ref();
+        let mut out = String::new();
         let mut copied_until = 0;
         let mut replacements = Vec::new();
         for (found, value_start) in matches_with_value_start(&pattern.regex, text) {
@@ -267,6 +311,9 @@ impl Scrubber {
             };
             if end == value_start {
                 continue;
+            }
+            if out.is_empty() {
+                out.reserve(text.len());
             }
             let (kept, marker) = marker_for(pattern, &text[value_start..end]);
             let start = value_start + kept;
@@ -286,10 +333,36 @@ impl Scrubber {
             return;
         }
         out.push_str(&text[copied_until..]);
-        result.text = out;
-        result.markers.record(&replacements);
-        result.add_redactions(&pattern.name, replacements.len());
+        state.text = Cow::Owned(out);
+        state.markers.record(&replacements);
+        state.add_redactions(&pattern.name, replacements.len());
     }
+}
+
+struct CompiledLearned {
+    shapes: Vec<(String, Regex)>,
+    name_by_digest: HashMap<[u8; 32], String>,
+    lengths: LengthSet,
+}
+
+fn compile_learned(entries: &[crate::config::LearnedSecret]) -> Result<CompiledLearned, String> {
+    let mut shapes = Vec::new();
+    let mut name_by_digest = HashMap::new();
+    let mut lengths = LengthSet::default();
+    for learned in entries {
+        if let Some(digest) = decode_sha256_hex(&learned.sha256) {
+            name_by_digest.insert(digest, learned.name.clone());
+            lengths.insert(learned.byte_len);
+        }
+        if let Some(shape) = &learned.shape {
+            shapes.push((learned.name.clone(), compile_go_regex(shape)?));
+        }
+    }
+    Ok(CompiledLearned {
+        shapes,
+        name_by_digest,
+        lengths,
+    })
 }
 
 /// Every match with where its redacted part begins. A row whose regex names a

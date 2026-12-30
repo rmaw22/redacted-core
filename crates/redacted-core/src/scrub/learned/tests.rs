@@ -144,7 +144,7 @@ fn learn_keeps_no_piece_of_a_prefixed_value_in_any_form() {
     let value = "Kopi-Susu-2026-x9";
     let entry = learn("DB_PASS", value).unwrap();
     assert_eq!(entry.shape, None);
-    let stored = serde_yaml::to_string(&entry).unwrap();
+    let stored = serde_json::to_string(&entry).unwrap();
     let chars: Vec<char> = value.chars().collect();
     for window in chars.windows(4) {
         let piece: String = window.iter().collect();

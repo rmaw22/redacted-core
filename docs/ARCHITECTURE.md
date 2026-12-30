@@ -37,12 +37,15 @@ stdin -> cli::run_scrub -> looks_like_hook_payload?
 | `src/settings.rs` | Claude Code `settings.json`: read, `install_hook`, `remove_hook`, find our entry. |
 | `src/init.rs` | `redacted init` (env file pick, `parse_dotenv`, `with_url_passwords`, the secrets picker, the rotated-keys opt-in, `merge_learned_into_config`, hook install) and `uninstall`. |
 | `src/verify.rs` | `redacted verify`: one `Check` per line, exit 1 on any FAIL. |
-| `src/scrub.rs` | `Scrubber`: builds every tier, runs vendor patterns and the heuristic, writes markers. |
-| `src/scrub/learned.rs` | Learned tier: shape and exact-hash matching, `sha256_hex`, `learned_value_hint`. |
+| `src/scrub.rs` | `Scrubber`: builds every tier, runs vendor patterns and the heuristic, exposes `scrub`, `find`, and `scrub_with`. |
+| `src/scrub/engine_yml.rs` | Zero-dependency parser for the embedded `src/engine.yml` ruleset (keeps `redacted-core` free of `serde_yaml`). |
+| `src/scrub/prefilter.rs` | `PatternPrefilter`: single-pass Aho-Corasick scan (overlapping exact and ASCII case-insensitive) that activates only matching patterns. |
+| `src/scrub/learned.rs` | Learned tier: shape and exact-hash matching (`LengthSet` bitmask and raw SHA-256 digests), `sha256_hex`, `learned_value_hint`. |
 | `src/scrub/guards.rs` | `should_skip_match`: allow lists and the guards that keep identifiers, code and URLs. |
 | `src/scrub/pii.rs` | Validators for the PII rows: card, IBAN, SSN, NIK, bank account, address, and where a labeled name ends. |
 | `src/scrub/findings.rs` | `Finding` and `MarkerLog`: where each redaction sat in the original text. |
 | `src/scrub/go_regex.rs` | `go_to_rust_regex`: rewrites Go RE2 syntax so patterns keep their 0.7 meaning under Rust `regex`. |
+| `src/tokenize.rs` | Lock-free `TokenVault` and `StreamRehydrator` for reversible tokenization and streaming rehydration across chunks. |
 | `src/scrub/benchmark.rs` | Test only (`#[cfg(test)]`): detection benchmark that plants each built-in pattern in 17 placements and writes `docs/BENCHMARK.md`. |
 | `src/engine.yml` | Built-in patterns and `allow_values`, compiled in with `include_str!`. |
 | `src/hook.rs` | PostToolUse protocol: payload parsing, block envelope, fail closed. |
@@ -76,11 +79,11 @@ Other paths:
 
 ## Detection tiers
 
-`Scrubber::scrub` runs the tiers in this order on one string. Each tier sees the markers of the one before.
+`Scrubber::scrub`, `Scrubber::find`, and `Scrubber::scrub_with` share one scan pipeline (`Cow<'_, str>`, so clean inputs never copy the input text) and run the tiers in this order. Each tier sees the markers of the one before.
 
-1. Vendor signatures: every pattern from `src/engine.yml`, then user `patterns` from `engine.yml`.
-   - A name in `whitelist` is skipped.
-   - `prefilters` (case-sensitive) and `prefilters_ignore_case` (against a lowercased copy) skip a regex when none of its literals appear.
+1. Vendor signatures: every enabled pattern from `src/engine.yml`, then user `patterns` from `engine.yml`.
+   - A name in `whitelist` is dropped when building the scrubber.
+   - `PatternPrefilter` scans once with Aho-Corasick overlapping search for `prefilters` (case-sensitive) and `prefilters_ignore_case` (ASCII case-insensitive, without lowercasing the input) and skips any regex whose literals do not appear.
    - `redact_matches` replaces each match unless `should_skip_match` keeps it.
    - PII rows (`kk`, `npwp`, `nik`, `bpjs`, `credit_card`, `iban`, `us_ssn`, `passport`, `bank_account`, `email`, `phone`, `address`, `person_name`) carry `opt_in: true` and sit last. `compile_vendor_patterns` drops each one unless its `pii` toggle is on (`kk` follows `nik`), and `is_pii_lookalike` skips reserved domains, URL logins and numbers glued to versions, IPs or timestamps.
    - The identity and payment rows match a shape only. The validators in `src/scrub/pii.rs` then check the fields and check digits (Luhn and network prefix, IBAN mod-97, NIK region and birth date, SSN ranges). They run before `phone`, which would otherwise take the zero-led groups of a spaced card number. `kk` and `npwp` run before `nik`, which would otherwise label their 16 digits, and `person_name` runs last so `passport` can still read a name between its label and number.
